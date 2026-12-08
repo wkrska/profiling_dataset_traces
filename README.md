@@ -155,6 +155,7 @@ python3 run_clustering_analysis.py --buckets     # 2D manual regime buckets + ou
 python3 run_clustering_analysis.py --kmeans-2d   # All 4 (Un)Biased x (Un)Balanced K-means plots
 python3 run_clustering_analysis.py --kmeans-3d   # Interactive 3D K-means HTML plot
 python3 run_clustering_analysis.py --pruned      # 15-NN outlier pruning + Gap-statistic optimal-k K-means
+python3 run_clustering_analysis.py --hill        # Hill-transformed skew clustering (high dynamic range in s in [0.3, 2.5])
 ```
 
 ### Generated Clustering Outputs
@@ -172,5 +173,8 @@ python3 run_clustering_analysis.py --pruned      # 15-NN outlier pruning + Gap-s
 * **Pruned Optimal K-Means (15-NN + Gap Statistic)**:
   * [`figures/kmeans_diagnostics_pruned.png`](./figures/kmeans_diagnostics_pruned.png): 15-NN rank-weighted outlier pruning (Tukey $Q_3 + 1.5 \cdot \text{IQR}$) and Gap Statistic / Silhouette model selection ($k^* = 11$).
   * [`figures/scatter_kmeans_pruned_loglog.png`](./figures/scatter_kmeans_pruned_loglog.png): Pruned K-means ($k^*=11$) convex-hull clusters with the 156 pruned outliers shown separately.
+* **Hill-Transformed Skew K-Means ($y(s) = s^{1.5}/(s^{1.5}+1)$)**:
+  * [`figures/kmeans_diagnostics_hill.png`](./figures/kmeans_diagnostics_hill.png): 15-NN pruning + Gap/Silhouette selection ($k^* = 13$) in Hill-skew space.
+  * [`figures/scatter_kmeans_hill_skew.png`](./figures/scatter_kmeans_hill_skew.png): High-dynamic-range clustering across $s \in [0.3, 2.5]$ with compressed tails ($s < 0.1, s > 3.0$).
 * **Cluster Summary CSVs**:
-  * [`results/cluster_trace_length_stats.csv`](./results/cluster_trace_length_stats.csv), [`results/kmeans_weighted_clusters.csv`](./results/kmeans_weighted_clusters.csv), [`results/kmeans_balanced_clusters.csv`](./results/kmeans_balanced_clusters.csv), [`results/kmeans_3d_clusters.csv`](./results/kmeans_3d_clusters.csv), [`results/kmeans_pruned_clusters.csv`](./results/kmeans_pruned_clusters.csv).
+  * [`results/cluster_trace_length_stats.csv`](./results/cluster_trace_length_stats.csv), [`results/kmeans_weighted_clusters.csv`](./results/kmeans_weighted_clusters.csv), [`results/kmeans_balanced_clusters.csv`](./results/kmeans_balanced_clusters.csv), [`results/kmeans_3d_clusters.csv`](./results/kmeans_3d_clusters.csv), [`results/kmeans_pruned_clusters.csv`](./results/kmeans_pruned_clusters.csv), [`results/kmeans_hill_clusters.csv`](./results/kmeans_hill_clusters.csv).

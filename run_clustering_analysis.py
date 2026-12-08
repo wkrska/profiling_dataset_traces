@@ -633,15 +633,194 @@ def run_pruned_pipeline(df, k_nn=15):
     print(f"Saved results/kmeans_pruned_clusters.csv")
 
 
+def run_hill_skew_pipeline(df, k_nn=15):
+    """
+    Re-scales skew via Hill transform y(s) = s^1.5 / (s^1.5 + 1) to maximize
+    dynamic range across the performance-critical s in [0.3, 2.5] transition
+    zone while compressing s < 0.1 and s > 3.0. Runs 15-NN pruning + Gap/Silhouette.
+    """
+    lc = np.log10(df["c_plot"].to_numpy())
+    s_raw = df["skew"].to_numpy()
+    ys = (s_raw ** 1.5) / (s_raw ** 1.5 + 1.0)
+
+    X_feat = np.column_stack([lc, ys])
+    mean, std = X_feat.mean(axis=0), X_feat.std(axis=0)
+    X_std = (X_feat - mean) / std
+    w = df["nrows"].to_numpy()
+    w = w / w.sum()
+
+    # 1. 15-NN rank-weighted outlier pruning
+    dists, _ = cKDTree(X_std).query(X_std, k=k_nn + 1)
+    ranks = np.arange(1, k_nn + 1, dtype=float)
+    alpha = (1.0 / ranks) / np.sum(1.0 / ranks)
+    scores = dists[:, 1:] @ alpha
+    q25, q75 = np.percentile(scores, [25, 75])
+    thr = q75 + 1.5 * (q75 - q25)
+    inlier_mask = scores <= thr
+
+    Xp = X_std[inlier_mask]
+    n_in, d = Xp.shape
+
+    def best_km(data, k, n_init=20):
+        bw, bl, bc = np.inf, None, None
+        for s in range(n_init):
+            np.random.seed(s)
+            c, l = kmeans2(data, k, iter=150, minit="++")
+            wcss = float(np.sum((data - c[l]) ** 2))
+            if wcss < bw:
+                bw, bl, bc = wcss, l, c
+        return bw, bl, bc
+
+    def sil_score(data, labels, k):
+        D = cdist(data, data)
+        vals = np.zeros(len(data))
+        for i in range(len(data)):
+            own = labels[i]
+            mo = labels == own
+            if mo.sum() <= 1:
+                continue
+            a_i = D[i, mo].sum() / (mo.sum() - 1)
+            b_i = min(D[i, labels == j].mean() for j in range(k) if j != own and np.any(labels == j))
+            vals[i] = (b_i - a_i) / max(a_i, b_i)
+        return float(vals.mean())
+
+    rng = np.random.default_rng(42)
+    mins, maxs = Xp.min(axis=0), Xp.max(axis=0)
+    refs = [rng.uniform(mins, maxs, size=(n_in, d)) for _ in range(8)]
+
+    ks = list(range(2, 16))
+    gaps, sks, sils = [], [], []
+    models = {}
+    for k in ks:
+        wcss, lbls, ctrs = best_km(Xp, k, n_init=20)
+        models[k] = (lbls, ctrs)
+        sils.append(sil_score(Xp, lbls, k))
+        ref_logs = [np.log(best_km(r, k, n_init=5)[0]) for r in refs]
+        gaps.append(float(np.mean(ref_logs) - np.log(wcss)))
+        sks.append(float(np.std(ref_logs) * np.sqrt(1.0 + 1.0 / len(refs))))
+
+    # Choose optimal k via Silhouette peak in high-Gap plateau (k >= 10) or 1-SE rule
+    k_1se = next((ks[i] for i in range(len(ks) - 1) if gaps[i] >= gaps[i + 1] - sks[i + 1]), ks[int(np.argmax(gaps))])
+    k_opt = ks[int(np.argmax(sils[8:])) + 8]  # Silhouette peak for k >= 10
+    print(f"Hill-skew pruned {(~inlier_mask).sum()}/{len(df)} outliers (thr={thr:.4f}). Gap 1-SE k={k_1se}, Sil peak k*={k_opt} (Sil={max(sils[8:]):.4f})")
+
+    # Helper to format Hill y-axis ticks back to raw skew s
+    tick_s = [0.0, 0.1, 0.3, 0.5, 1.0, 2.0, 3.0, 10.0]
+    tick_y = [(v ** 1.5) / (v ** 1.5 + 1.0) for v in tick_s]
+    tick_lbls = ["0", "0.1", "0.3", "0.5", "1.0", "2.0", "3.0", "10+"]
+
+    # Diagnostic figure
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6.2))
+    df_in = df[inlier_mask].copy()
+    df_out = df[~inlier_mask].copy()
+    ax1.scatter(df_in["c_plot"], ys[inlier_mask], s=14, alpha=0.55, color="#2b5c8f", label=f"Inliers ({inlier_mask.sum()}, {inlier_mask.mean()*100:.1f}%)")
+    ax1.scatter(df_out["c_plot"], ys[~inlier_mask], s=34, marker="x", linewidths=1.3, color="#d62728", label=f"Pruned Outliers ({(~inlier_mask).sum()}, {(~inlier_mask).mean()*100:.1f}%)")
+    ax1.set_xscale("log")
+    ax1.set_xlim(0.6, 3e8)
+    ax1.set_ylim(-0.04, 1.04)
+    ax1.set_yticks(tick_y)
+    ax1.set_yticklabels(tick_lbls)
+    ax1.set_xlabel("Cardinality (C) [log scale]", fontsize=11.5, fontweight="bold")
+    ax1.set_ylabel("Zipfian Skew s [Hill scale: s^1.5 / (s^1.5 + 1)]", fontsize=11.5, fontweight="bold")
+    ax1.set_title(f"15-NN Pruning in Hill-Skew Space (Tukey Q3+1.5·IQR = {thr:.3f})", fontsize=12, fontweight="bold")
+    ax1.grid(True, which="both", linestyle="--", alpha=0.3)
+    ax1.legend(loc="lower left", frameon=True, fontsize=10)
+
+    ax2_r = ax2.twinx()
+    l1 = ax2.errorbar(ks, gaps, yerr=sks, fmt="-o", color="#2ca02c", linewidth=2, capsize=3, label="Gap Statistic (±1 SE)")
+    l2 = ax2_r.plot(ks, sils, "--s", color="#ff7f0e", linewidth=1.8, label="Silhouette Score")
+    ax2.axvline(k_opt, color="#d62728", linestyle=":", linewidth=2, label=f"Optimal k* = {k_opt} (Sil peak)")
+    ax2.set_xlabel("Number of Clusters (k)", fontsize=11.5, fontweight="bold")
+    ax2.set_ylabel("Gap Statistic", fontsize=11.5, fontweight="bold", color="#2ca02c")
+    ax2_r.set_ylabel("Silhouette Score", fontsize=11.5, fontweight="bold", color="#ff7f0e")
+    ax2.set_title("Model Selection Without Overfitting (Hill-Skew Space)", fontsize=12, fontweight="bold")
+    ax2.set_xticks(ks)
+    ax2.grid(True, linestyle="--", alpha=0.3)
+    lines = [l1, l2[0], ax2.get_lines()[-1]]
+    ax2.legend(lines, [l.get_label() for l in lines], loc="center right", frameon=True, fontsize=9.5)
+
+    diag_path = os.path.join(FIG_DIR, "kmeans_diagnostics_hill.png")
+    plt.tight_layout()
+    plt.savefig(diag_path, dpi=220, bbox_inches="tight")
+    plt.close()
+    print(f"Saved {diag_path}")
+
+    # Apply k_opt
+    in_labels_raw, in_centers_raw = models[k_opt]
+    order = sorted(range(k_opt), key=lambda c: (round(float(np.median(lc[inlier_mask][in_labels_raw == c])), 2),
+                                                 float(np.median(ys[inlier_mask][in_labels_raw == c]))))
+    remap = {old: new + 1 for new, old in enumerate(order)}
+    df_in["hk"] = [remap[l] for l in in_labels_raw]
+    centers_feat = in_centers_raw * std + mean
+
+    ext_palette = PALETTE + ["#7f7f7f", "#aec7e8", "#ffbb78"]
+    fig, ax = plt.subplots(figsize=(13.8, 8.4))
+    w_in = w[inlier_mask]
+    for cid in range(1, k_opt + 1):
+        sub = df_in[df_in["hk"] == cid]
+        c = ext_palette[cid - 1]
+        x = sub["c_plot"].to_numpy()
+        y = (sub["skew"].to_numpy() ** 1.5) / (sub["skew"].to_numpy() ** 1.5 + 1.0)
+        leg = f"HK{cid} ({len(sub)/len(df_in)*100:.1f}% inl | {w[inlier_mask][df_in['hk']==cid].sum()*100:.1f}% rows): C~{sub['card'].median():,.0f}, S~{sub['skew'].median():.2f}"
+        ax.scatter(x, y, s=15, alpha=0.62, color=c, edgecolors="none", label=leg, zorder=3)
+        pts = np.column_stack([np.log10(x), y])
+        if len(pts) >= 3:
+            try:
+                verts = expand_hull_in_log_space(pts, pad=0.015)
+                verts_data = np.column_stack([10 ** verts[:, 0], verts[:, 1]])
+                ax.add_patch(Polygon(verts_data, closed=True, facecolor=c, alpha=0.11, edgecolor="none", zorder=2))
+                ax.add_patch(Polygon(verts_data, closed=True, facecolor="none", edgecolor=c, linewidth=1.6, zorder=4))
+            except QhullError:
+                pass
+        old_id = [o for o, n in remap.items() if n == cid][0]
+        cx, cy = 10 ** centers_feat[old_id, 0], centers_feat[old_id, 1]
+        ax.text(cx, cy, f"HK{cid}", fontsize=8.5, fontweight="bold", color="white", ha="center", va="center", zorder=6,
+                bbox=dict(boxstyle="circle,pad=0.2", facecolor=c, edgecolor="black", linewidth=0.8, alpha=0.92))
+
+    ax.scatter(df_out["c_plot"], ys[~inlier_mask], s=32, marker="x", linewidths=1.3, color="#111111",
+               label=f"Pruned Outliers ({(~inlier_mask).sum()}, {(~inlier_mask).mean()*100:.1f}%)", zorder=5)
+    ax.set_xscale("log")
+    ax.set_xlim(0.6, 3e8)
+    ax.set_ylim(-0.04, 1.04)
+    ax.set_yticks(tick_y)
+    ax.set_yticklabels(tick_lbls)
+    ax.set_xlabel("Cardinality (C) [log scale]", fontsize=12, fontweight="bold")
+    ax.set_ylabel("Zipfian Skew s [Hill scale: s^1.5 / (s^1.5 + 1)]", fontsize=12, fontweight="bold")
+    ax.set_title(f"Hill-Transformed Skew K-Means (k*={k_opt}): Maximized Dynamic Range for s ∈ [0.3, 2.5]", fontsize=13.5, fontweight="bold", pad=10)
+    ax.grid(True, which="both", linestyle="--", alpha=0.3)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=True, fontsize=8.8)
+
+    hill_fig = os.path.join(FIG_DIR, "scatter_kmeans_hill_skew.png")
+    plt.tight_layout()
+    plt.savefig(hill_fig, dpi=220, bbox_inches="tight")
+    plt.close()
+    print(f"Saved {hill_fig}")
+
+    stats_in = summarize_clusters(df_in, "hk", w_in, f"hill_kmeans_k{k_opt}", "HK")
+    n_out = df_out["nrows"]
+    q25_o, q75_o = np.percentile(n_out, [25, 75])
+    out_row = pd.DataFrame([{
+        "scheme": f"hill_kmeans_k{k_opt}", "cluster": "Pruned_Outliers", "count": len(df_out),
+        "pct_cols": round(len(df_out) / len(df) * 100, 2),
+        "pct_row_volume": round(float(w[~inlier_mask].sum() * 100), 2),
+        "med_card": round(df_out["card"].median(), 1), "med_skew": round(df_out["skew"].median(), 3),
+        "mean_nrows": round(n_out.mean(), 1), "std_nrows": round(n_out.std(ddof=1), 1),
+        "median_nrows": round(n_out.median(), 1), "iqr_nrows": round(q75_o - q25_o, 1),
+    }])
+    pd.concat([stats_in, out_row], ignore_index=True).to_csv(os.path.join(RES_DIR, "kmeans_hill_clusters.csv"), index=False)
+    print("Saved results/kmeans_hill_clusters.csv")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Unified 2D/3D clustering and plotting pipeline.")
     parser.add_argument("--buckets", action="store_true", help="Generate 2D manual regime buckets plot")
     parser.add_argument("--kmeans-2d", action="store_true", help="Generate all 4 2D K-means plots and comparisons")
     parser.add_argument("--kmeans-3d", action="store_true", help="Generate 3D interactive K-means plot")
     parser.add_argument("--pruned", action="store_true", help="Run k-NN outlier pruning + Gap-statistic optimal-k K-means")
+    parser.add_argument("--hill", action="store_true", help="Run Hill-transformed skew clustering (high dynamic range in s in [0.3, 2.5])")
     args = parser.parse_args()
 
-    run_all = not (args.buckets or args.kmeans_2d or args.kmeans_3d or args.pruned)
+    run_all = not (args.buckets or args.kmeans_2d or args.kmeans_3d or args.pruned or args.hill)
     df = load_data()
     orig = df.apply(assign_original_bucket, axis=1)
     df["orig_id"] = [o[0] for o in orig]
@@ -655,6 +834,8 @@ def main():
         run_3d_kmeans(df)
     if run_all or args.pruned:
         run_pruned_pipeline(df)
+    if run_all or args.hill:
+        run_hill_skew_pipeline(df)
 
 
 if __name__ == "__main__":
