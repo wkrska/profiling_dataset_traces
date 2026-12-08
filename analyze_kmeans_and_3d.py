@@ -232,80 +232,129 @@ def plot_kmeans_2d(df, centroids_data):
     print(f"Saved K-means plot to {out_path}")
 
 
-def build_3d_interactive_plot(df):
+def fit_kmeans_3d(df, k=11, n_init=50):
     lc = np.log10(df["c_plot"].to_numpy())
     ln = np.log10(np.maximum(df["nrows"].to_numpy(), 1.0))
     ls = np.log10(df["s_plot"].to_numpy())
+    X_log = np.column_stack([lc, ln, ls])
+    mean = X_log.mean(axis=0)
+    std = X_log.std(axis=0)
+    X_std = (X_log - mean) / std
 
-    # Fit degree-2 polynomial surface: log10(s) = f(log10(C), log10(N))
-    A = np.column_stack([np.ones_like(lc), lc, ln, lc**2, lc * ln, ln**2])
-    coef, _, _, _ = np.linalg.lstsq(A, ls, rcond=None)
-    pred = A @ coef
-    r2 = 1.0 - np.sum((ls - pred) ** 2) / np.sum((ls - ls.mean()) ** 2)
+    best_inertia = np.inf
+    best_labels = None
+    best_centroids_std = None
+    for seed in range(n_init):
+        np.random.seed(seed)
+        centroids, labels = kmeans2(X_std, k, iter=150, minit="++")
+        inertia = float(np.sum((X_std - centroids[labels]) ** 2))
+        if inertia < best_inertia:
+            best_inertia = inertia
+            best_labels = labels
+            best_centroids_std = centroids
 
-    # Create grid restricted to physically valid domain C <= N (lc <= ln + 0.05)
-    grid_c = np.linspace(lc.min(), lc.max(), 45)
-    grid_n = np.linspace(ln.min(), ln.max(), 45)
-    GC, GN = np.meshgrid(grid_c, grid_n)
-    GS = (
-        coef[0]
-        + coef[1] * GC
-        + coef[2] * GN
-        + coef[3] * (GC ** 2)
-        + coef[4] * GC * GN
-        + coef[5] * (GN ** 2)
+    # Sort clusters deterministically by (median log10(C), median log10(N), median log10(s))
+    order = sorted(
+        range(k),
+        key=lambda cid: (
+            round(float(np.median(lc[best_labels == cid])), 2),
+            round(float(np.median(ln[best_labels == cid])), 2),
+            float(np.median(ls[best_labels == cid])),
+        ),
     )
-    GS = np.where(GC <= GN + 0.05, GS, np.nan)
+    remap = {old: new + 1 for new, old in enumerate(order)}
+    df["kmeans3d_id"] = [remap[l] for l in best_labels]
 
+    centroids_log = best_centroids_std * std + mean
+    centroids_3d = {
+        remap[old]: (
+            float(centroids_log[old, 0]),
+            float(centroids_log[old, 1]),
+            float(centroids_log[old, 2]),
+        )
+        for old in range(k)
+    }
+    return df, centroids_3d, best_inertia
+
+
+def build_3d_interactive_plot(df, centroids_3d):
     palette = [
         "#1f77b4", "#17becf", "#9467bd", "#8c564b", "#2ca02c",
         "#bcbd22", "#e377c2", "#ff7f0e", "#d62728", "#006d77", "#34495e"
     ]
 
     fig = go.Figure()
+    total = len(df)
 
     for cid in range(1, 12):
-        sub = df[df["kmeans_id"] == cid]
+        sub = df[df["kmeans3d_id"] == cid]
+        col = palette[cid - 1]
+        pct = len(sub) / total * 100
+        med_c = sub["card"].median()
+        med_n = sub["nrows"].median()
+        med_s = sub["skew"].median()
+        name = f"3D-K{cid} ({pct:.1f}%): C~{med_c:,.0f}, N~{med_n:,.0f}, S~{med_s:.2f}"
+
+        x = np.log10(sub["c_plot"].to_numpy())
+        y = np.log10(np.maximum(sub["nrows"].to_numpy(), 1.0))
+        z = np.log10(sub["s_plot"].to_numpy())
+
         fig.add_trace(go.Scatter3d(
-            x=np.log10(sub["c_plot"]),
-            y=np.log10(np.maximum(sub["nrows"], 1.0)),
-            z=np.log10(sub["s_plot"]),
+            x=x, y=y, z=z,
             mode="markers",
-            name=f"K{cid} (n={len(sub)})",
-            marker=dict(size=3.5, color=palette[cid - 1], opacity=0.78),
+            name=name,
+            legendgroup=f"k{cid}",
+            marker=dict(size=3.5, color=col, opacity=0.78),
             text=[
-                f"{ds} ({src})<br>C={c:,.0f}<br>N={n:,.0f}<br>s={s:.3f}"
+                f"3D-K{cid} | {ds} ({src})<br>C={c:,.0f}<br>N={n:,.0f}<br>s={s:.3f}"
                 for ds, src, c, n, s in zip(sub["dataset"], sub["source"], sub["card"], sub["nrows"], sub["skew"])
             ],
             hoverinfo="text",
         ))
 
-    fig.add_trace(go.Surface(
-        x=GC, y=GN, z=GS,
-        name=f"Quad Surface Fit (R²={r2:.3f})",
-        colorscale="Viridis",
-        opacity=0.45,
-        showscale=True,
-        colorbar=dict(title="Fitted log10(s)", x=1.02, len=0.6),
-    ))
+        # 3D convex hull mesh for the cluster (toggles with legendgroup)
+        if len(sub) >= 4 and np.ptp(x) > 1e-4 and np.ptp(y) > 1e-4 and np.ptp(z) > 1e-4:
+            fig.add_trace(go.Mesh3d(
+                x=x, y=y, z=z,
+                alphahull=0,
+                color=col,
+                opacity=0.10,
+                legendgroup=f"k{cid}",
+                showlegend=False,
+                hoverinfo="skip",
+            ))
+
+        # Centroid marker
+        cx, cy, cz = centroids_3d[cid]
+        fig.add_trace(go.Scatter3d(
+            x=[cx], y=[cy], z=[cz],
+            mode="markers+text",
+            text=[f"K{cid}"],
+            textposition="top center",
+            textfont=dict(size=10, color=col),
+            marker=dict(size=7, symbol="diamond", color=col, line=dict(color="black", width=1.5)),
+            legendgroup=f"k{cid}",
+            showlegend=False,
+            hovertext=f"Centroid 3D-K{cid}<br>C={10**cx:,.0f}<br>N={10**cy:,.0f}<br>s={10**cz:.3f}",
+            hoverinfo="text",
+        ))
 
     fig.update_layout(
-        title=f"3D Interactive Analysis: Cardinality vs. Trace Length vs. Zipfian Skew (Surface R² = {r2:.3f})",
+        title="3D K-Means Clustering (k=11): Cardinality vs. Trace Length vs. Zipfian Skew (3,025 Traces)",
         scene=dict(
             xaxis_title="log10(Cardinality C)",
             yaxis_title="log10(Trace Length N)",
             zaxis_title="log10(Zipfian Skew s)",
         ),
-        legend=dict(x=0.01, y=0.99, bgcolor="rgba(255,255,255,0.8)"),
+        legend=dict(x=1.01, y=0.99, bgcolor="rgba(255,255,255,0.85)", font=dict(size=10)),
         margin=dict(l=0, r=0, b=0, t=45),
-        width=1150,
-        height=800,
+        width=1300,
+        height=820,
     )
 
-    out_html = os.path.join(FIG_DIR, "scatter_3d_surface.html")
+    out_html = os.path.join(FIG_DIR, "scatter_3d_kmeans.html")
     fig.write_html(out_html)
-    print(f"Saved 3D interactive plot to {out_html} (Surface R² = {r2:.4f})")
-    return r2, coef
+    print(f"Saved 3D K-means interactive plot to {out_html}")
 
 
 def main():
@@ -317,25 +366,22 @@ def main():
     df["orig_id"] = [o[0] for o in orig]
     df["orig_name"] = [o[1] for o in orig]
 
-    df, centroids_data, inertia = fit_kmeans(df, k=11, n_init=50)
+    df, centroids_data, _ = fit_kmeans(df, k=11, n_init=50)
     df["kmeans_name"] = df["kmeans_id"].apply(lambda i: f"K{i}")
 
+    df, centroids_3d, inertia_3d = fit_kmeans_3d(df, k=11, n_init=50)
+    df["kmeans3d_name"] = df["kmeans3d_id"].apply(lambda i: f"3D-K{i}")
+
     plot_kmeans_2d(df, centroids_data)
-    r2, _ = build_3d_interactive_plot(df)
+    build_3d_interactive_plot(df, centroids_3d)
 
-    stats_kmeans = summarize_trace_lengths(df, "kmeans_id", "kmeans_name")
-    stats_orig = summarize_trace_lengths(df, "orig_id", "orig_name")
-    all_stats = pd.concat([stats_kmeans, stats_orig], ignore_index=True)
+    stats_3d = summarize_trace_lengths(df, "kmeans3d_id", "kmeans3d_name")
+    stats_3d_path = os.path.join(RES_DIR, "kmeans_3d_clusters.csv")
+    stats_3d.to_csv(stats_3d_path, index=False)
+    print(f"Saved 3D K-means cluster stats to {stats_3d_path} (inertia={inertia_3d:.2f})")
 
-    stats_path = os.path.join(RES_DIR, "cluster_trace_length_stats.csv")
-    all_stats.to_csv(stats_path, index=False)
-    print(f"Saved trace-length stats to {stats_path}")
-
-    print("\n=== K-MEANS CLUSTERS (k=11) TRACE LENGTH STATS ===")
-    print(stats_kmeans[["cluster_name", "count", "pct", "med_card", "med_skew", "mean_nrows", "std_nrows", "median_nrows", "iqr_nrows"]].to_string(index=False))
-
-    print("\n=== ORIGINAL BUCKETS TRACE LENGTH STATS ===")
-    print(stats_orig[["cluster_name", "count", "pct", "med_card", "med_skew", "mean_nrows", "std_nrows", "median_nrows", "iqr_nrows"]].to_string(index=False))
+    print("\n=== 3D K-MEANS CLUSTERS (k=11) ===")
+    print(stats_3d[["cluster_name", "count", "pct", "med_card", "med_skew", "mean_nrows", "std_nrows", "median_nrows", "iqr_nrows"]].to_string(index=False))
 
 
 if __name__ == "__main__":
