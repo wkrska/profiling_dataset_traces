@@ -20,7 +20,7 @@ This repository contains tools to reproduce and analyze the empirical column pro
 Install the required analytical and visualization dependencies:
 
 ```bash
-pip install pyarrow duckdb pandas numpy scipy matplotlib seaborn
+pip install pyarrow duckdb pandas numpy scipy matplotlib seaborn plotly
 ```
 
 ---
@@ -139,3 +139,34 @@ Three separate 2D pairwise spaces comparing Total Records, Cardinality, and Zipf
    * Evaluates whether data scale influences value skewness, annotated with the Uniform ($s \le 0.01$) and Gentle Zipf ($s = 2.0$) boundaries.
 3. **Cardinality vs Skew** ([`figures/scatter_cardinality_vs_skew.png`](./figures/scatter_cardinality_vs_skew.png)):
    * Highlights how extreme skew ($s > 2$) is concentrated in categorical columns, while high-cardinality columns settle toward moderate Zipfian long tails ($s \approx 0.8 - 1.5$).
+
+---
+
+## 5. Joint 2D/3D Clustering & Bucket Analysis (`run_clustering_analysis.py`)
+
+[`run_clustering_analysis.py`](./run_clustering_analysis.py) consolidates all joint `(Cardinality, Skew, Trace Length)` clustering and visualization outputs into a single script:
+
+```bash
+# Regenerate all bucket, 2D K-means (4-way + individual), and 3D interactive plots + CSVs
+python3 run_clustering_analysis.py
+
+# Or run specific stages individually:
+python3 run_clustering_analysis.py --buckets     # 2D manual regime buckets + outliers
+python3 run_clustering_analysis.py --kmeans-2d   # All 4 (Un)Biased x (Un)Balanced K-means plots
+python3 run_clustering_analysis.py --kmeans-3d   # Interactive 3D K-means HTML plot
+```
+
+### Generated Clustering Outputs
+* **2D Regime Buckets & Outliers**:
+  * [`figures/scatter_buckets_loglog.png`](./figures/scatter_buckets_loglog.png): 10 joint `(C, s)` convex-hull regimes + 3.54% decoupled outliers.
+* **2D K-Means Variants ($k=11$ in standardized $\log_{10} C, \log_{10} s$)**:
+  * [`figures/scatter_kmeans_4way_comparison.png`](./figures/scatter_kmeans_4way_comparison.png): 2×2 comparison across `(Un)Biased × (Un)Balanced`.
+  * [`figures/scatter_kmeans_loglog.png`](./figures/scatter_kmeans_loglog.png): Unbiased, Unbalanced (standard K-means).
+  * [`figures/scatter_kmeans_weighted_loglog.png`](./figures/scatter_kmeans_weighted_loglog.png): Biased ($w_i \propto N_i$), Unbalanced.
+  * [`figures/scatter_kmeans_unbiased_balanced_loglog.png`](./figures/scatter_kmeans_unbiased_balanced_loglog.png): Unbiased, Balanced (exact 275 columns/cluster).
+  * [`figures/scatter_kmeans_biased_balanced_loglog.png`](./figures/scatter_kmeans_biased_balanced_loglog.png): Biased ($w_i \propto N_i$), Balanced (~9.09% row volume/cluster).
+  * [`figures/scatter_kmeans_balanced_loglog.png`](./figures/scatter_kmeans_balanced_loglog.png): Side-by-side balanced comparison.
+* **3D Interactive K-Means ($k=11$ in $\log_{10} C, \log_{10} N, \log_{10} s$)**:
+  * [`figures/scatter_3d_kmeans.html`](./figures/scatter_3d_kmeans.html): Interactive 3D Plotly scatter + convex-hull meshes.
+* **Cluster Summary CSVs**:
+  * [`results/cluster_trace_length_stats.csv`](./results/cluster_trace_length_stats.csv), [`results/kmeans_weighted_clusters.csv`](./results/kmeans_weighted_clusters.csv), [`results/kmeans_balanced_clusters.csv`](./results/kmeans_balanced_clusters.csv), [`results/kmeans_3d_clusters.csv`](./results/kmeans_3d_clusters.csv).
