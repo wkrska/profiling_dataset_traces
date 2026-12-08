@@ -38,7 +38,8 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Polygon
 from scipy.cluster.vq import kmeans2
 from scipy.optimize import linear_sum_assignment
-from scipy.spatial import ConvexHull, QhullError
+from scipy.spatial import ConvexHull, QhullError, cKDTree
+from scipy.spatial.distance import cdist
 import plotly.graph_objects as go
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -506,14 +507,141 @@ def run_3d_kmeans(df):
     )
 
 
+def run_pruned_pipeline(df, k_nn=15):
+    lc = np.log10(df["c_plot"].to_numpy())
+    ls = np.log10(df["s_plot"].to_numpy())
+    X_log = np.column_stack([lc, ls])
+    mean, std = X_log.mean(axis=0), X_log.std(axis=0)
+    X_std = (X_log - mean) / std
+    w = df["nrows"].to_numpy()
+    w = w / w.sum()
+
+    # 1. Rigorous outlier pruning via rank-weighted k-NN distance + Tukey upper fence (Q3 + 1.5*IQR)
+    dists, _ = cKDTree(X_std).query(X_std, k=k_nn + 1)
+    ranks = np.arange(1, k_nn + 1, dtype=float)
+    alpha = (1.0 / ranks) / np.sum(1.0 / ranks)
+    scores = dists[:, 1:] @ alpha
+    q25, q75 = np.percentile(scores, [25, 75])
+    thr = q75 + 1.5 * (q75 - q25)
+    inlier_mask = scores <= thr
+
+    Xp = X_std[inlier_mask]
+    n_in, d = Xp.shape
+
+    # 2. Optimal k selection without overfitting: Gap Statistic + Silhouette on pruned inliers
+    def best_km(data, k, n_init=20):
+        best_wcss, best_l, best_c = np.inf, None, None
+        for s in range(n_init):
+            np.random.seed(s)
+            c, l = kmeans2(data, k, iter=150, minit="++")
+            wcss = float(np.sum((data - c[l]) ** 2))
+            if wcss < best_wcss:
+                best_wcss, best_l, best_c = wcss, l, c
+        return best_wcss, best_l, best_c
+
+    def sil_score(data, labels, k):
+        D = cdist(data, data)
+        vals = np.zeros(len(data))
+        for i in range(len(data)):
+            own = labels[i]
+            mo = labels == own
+            if mo.sum() <= 1:
+                continue
+            a_i = D[i, mo].sum() / (mo.sum() - 1)
+            b_i = min(D[i, labels == j].mean() for j in range(k) if j != own and np.any(labels == j))
+            vals[i] = (b_i - a_i) / max(a_i, b_i)
+        return float(vals.mean())
+
+    rng = np.random.default_rng(42)
+    mins, maxs = Xp.min(axis=0), Xp.max(axis=0)
+    refs = [rng.uniform(mins, maxs, size=(n_in, d)) for _ in range(8)]
+
+    ks = list(range(2, 16))
+    gaps, sks, sils, wcss_list = [], [], [], []
+    models = {}
+    for k in ks:
+        wcss, lbls, ctrs = best_km(Xp, k, n_init=20)
+        models[k] = (lbls, ctrs)
+        wcss_list.append(wcss)
+        sils.append(sil_score(Xp, lbls, k))
+        ref_logs = [np.log(best_km(r, k, n_init=5)[0]) for r in refs]
+        gaps.append(float(np.mean(ref_logs) - np.log(wcss)))
+        sks.append(float(np.std(ref_logs) * np.sqrt(1.0 + 1.0 / len(refs))))
+
+    # Tibshirani 1-SE rule + peak Gap
+    k_gap_1se = next((ks[i] for i in range(len(ks) - 1) if gaps[i] >= gaps[i + 1] - sks[i + 1]), ks[int(np.argmax(gaps))])
+    k_opt = ks[int(np.argmax(gaps))]
+    print(f"Pruned {(~inlier_mask).sum()}/{len(df)} outliers (thr={thr:.4f}). Gap peak k*={k_opt}, 1-SE k={k_gap_1se}")
+
+    # Plot diagnostic figure (Outlier Pruning + Gap/Silhouette curves)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6.2))
+    df_in = df[inlier_mask]
+    df_out = df[~inlier_mask]
+    ax1.scatter(df_in["c_plot"], df_in["s_plot"], s=14, alpha=0.55, color="#2b5c8f", label=f"Inliers ({inlier_mask.sum()}, {inlier_mask.mean()*100:.1f}%)")
+    ax1.scatter(df_out["c_plot"], df_out["s_plot"], s=34, marker="x", linewidths=1.3, color="#d62728", label=f"Pruned Outliers ({(~inlier_mask).sum()}, {(~inlier_mask).mean()*100:.1f}%)")
+    style_loglog_axes(ax1, f"15-NN Rank-Weighted Outlier Pruning (Tukey Q3+1.5·IQR = {thr:.3f})")
+    ax1.legend(loc="lower left", frameon=True, fontsize=10)
+
+    ax2_r = ax2.twinx()
+    l1 = ax2.errorbar(ks, gaps, yerr=sks, fmt="-o", color="#2ca02c", linewidth=2, capsize=3, label="Gap Statistic (±1 SE)")
+    l2 = ax2_r.plot(ks, sils, "--s", color="#ff7f0e", linewidth=1.8, label="Silhouette Score")
+    ax2.axvline(k_opt, color="#d62728", linestyle=":", linewidth=2, label=f"Peak Gap k* = {k_opt}")
+    ax2.set_xlabel("Number of Clusters (k)", fontsize=11.5, fontweight="bold")
+    ax2.set_ylabel("Gap Statistic", fontsize=11.5, fontweight="bold", color="#2ca02c")
+    ax2_r.set_ylabel("Silhouette Score", fontsize=11.5, fontweight="bold", color="#ff7f0e")
+    ax2.set_title("Model Selection Without Overfitting (Gap Statistic & Silhouette)", fontsize=12.5, fontweight="bold")
+    ax2.set_xticks(ks)
+    ax2.grid(True, linestyle="--", alpha=0.3)
+    lines = [l1, l2[0], ax2.get_lines()[-1]]
+    ax2.legend(lines, [l.get_label() for l in lines], loc="center right", frameon=True, fontsize=9.5)
+
+    diag_path = os.path.join(FIG_DIR, "kmeans_diagnostics_pruned.png")
+    plt.tight_layout()
+    plt.savefig(diag_path, dpi=220, bbox_inches="tight")
+    plt.close()
+    print(f"Saved {diag_path}")
+
+    # Apply optimal k* to pruned data and plot
+    in_labels_raw, in_centers_raw = models[k_opt]
+    in_labels, in_centers = sort_clusters_2d(in_labels_raw, in_centers_raw, lc[inlier_mask], ls[inlier_mask], mean, std, k=k_opt)
+    df_in = df_in.copy()
+    df_in["pk"] = in_labels
+    w_in = w[inlier_mask]
+
+    fig, ax = plt.subplots(figsize=(13.5, 8.2))
+    draw_kmeans_panel(ax, df_in, "pk", in_centers, w_in / w_in.sum(), f"Pruned Optimal K-Means (k*={k_opt}, 15-NN Outlier-Filtered)", "PK", legend_mode="right")
+    ax.scatter(df_out["c_plot"], df_out["s_plot"], s=32, marker="x", linewidths=1.3, color="#111111", label=f"Pruned Outliers ({(~inlier_mask).sum()}, {(~inlier_mask).mean()*100:.1f}%)", zorder=5)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=True, fontsize=9)
+    pruned_fig = os.path.join(FIG_DIR, "scatter_kmeans_pruned_loglog.png")
+    plt.tight_layout()
+    plt.savefig(pruned_fig, dpi=220, bbox_inches="tight")
+    plt.close()
+    print(f"Saved {pruned_fig}")
+
+    stats_in = summarize_clusters(df_in, "pk", w_in, f"pruned_kmeans_k{k_opt}", "PK")
+    n_out = df_out["nrows"]
+    q25_o, q75_o = np.percentile(n_out, [25, 75])
+    out_row = pd.DataFrame([{
+        "scheme": f"pruned_kmeans_k{k_opt}", "cluster": "Pruned_Outliers", "count": len(df_out),
+        "pct_cols": round(len(df_out) / len(df) * 100, 2),
+        "pct_row_volume": round(float(w[~inlier_mask].sum() * 100), 2),
+        "med_card": round(df_out["card"].median(), 1), "med_skew": round(df_out["skew"].median(), 3),
+        "mean_nrows": round(n_out.mean(), 1), "std_nrows": round(n_out.std(ddof=1), 1),
+        "median_nrows": round(n_out.median(), 1), "iqr_nrows": round(q75_o - q25_o, 1),
+    }])
+    pd.concat([stats_in, out_row], ignore_index=True).to_csv(os.path.join(RES_DIR, "kmeans_pruned_clusters.csv"), index=False)
+    print(f"Saved results/kmeans_pruned_clusters.csv")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Unified 2D/3D clustering and plotting pipeline.")
     parser.add_argument("--buckets", action="store_true", help="Generate 2D manual regime buckets plot")
     parser.add_argument("--kmeans-2d", action="store_true", help="Generate all 4 2D K-means plots and comparisons")
     parser.add_argument("--kmeans-3d", action="store_true", help="Generate 3D interactive K-means plot")
+    parser.add_argument("--pruned", action="store_true", help="Run k-NN outlier pruning + Gap-statistic optimal-k K-means")
     args = parser.parse_args()
 
-    run_all = not (args.buckets or args.kmeans_2d or args.kmeans_3d)
+    run_all = not (args.buckets or args.kmeans_2d or args.kmeans_3d or args.pruned)
     df = load_data()
     orig = df.apply(assign_original_bucket, axis=1)
     df["orig_id"] = [o[0] for o in orig]
@@ -525,6 +653,8 @@ def main():
         run_2d_kmeans_suite(df)
     if run_all or args.kmeans_3d:
         run_3d_kmeans(df)
+    if run_all or args.pruned:
+        run_pruned_pipeline(df)
 
 
 if __name__ == "__main__":
